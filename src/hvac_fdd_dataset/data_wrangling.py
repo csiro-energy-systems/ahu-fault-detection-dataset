@@ -1,6 +1,7 @@
 import os
 import re
 from pathlib import Path
+from typing import List, Optional
 
 import pandas as pd
 from loguru import logger
@@ -8,7 +9,11 @@ from scipy.io import loadmat
 from tqdm import tqdm
 
 from config import config
-from hvac_fdd_dataset.fault_generator import experiments_missing_from, read_fault_log, read_proxy_runs
+from hvac_fdd_dataset.control_days import SUSTAINED_WINDOW, flag_days
+from hvac_fdd_dataset.fault_generator import (LOCAL_TZ,
+                                              experiments_missing_from,
+                                              read_fault_log, read_log_events,
+                                              read_proxy_runs)
 
 logger.configure(**config.logging)
 while len(list(Path(".").glob("pyproject.toml"))) == 0:
@@ -65,7 +70,7 @@ def wrangle_proxy_points(xyc_dir: Path):
     read_proxy_runs(xyc_dir).to_parquet("data/proxy_points.parquet", index=False)
 
 
-def add_logged_experiments(log_files: list, start_year: int):
+def add_logged_experiments(log_files: List[Path], start_year: int):
     """
     Appends fault experiments recorded in fault-generator logs but missing from ``data/fault-experiments.parquet``.
     Run after ``wrangle_data()``, which rewrites that file from the spreadsheet. For internal CSIRO use only.
@@ -119,6 +124,52 @@ def correct_hand_entered_experiments():
         gt.loc[gt.index.max() + 1] = [9, (pd.Timestamp(0) + (end - AHU9_RA_DAMPER_SET)).time(), 100.0, "RA Damper Stuck Open",
                                       "RA Damper Stuck Open 100.0", description, AHU9_RA_DAMPER_SET, end]
     gt.to_parquet("data/fault-experiments.parquet", coerce_timestamps="us", allow_truncated_timestamps=True)
+
+
+#: Days the 2015 FDD project recorded as fault days for AHU 9 and 10 (its configFiles/AHU*_FaultDays.xls), without fault details.
+LISTED_FAULT_DAYS = [pd.Timestamp("2015-02-25")]
+
+#: Proxy point histories surviving in the partial BMS database dump, per AHU: (dump file name, AHU column holding the proxy's unfaulted value).
+#: AHU 9's fan speed proxy equals the commanded fan speed unless faulted; AHU 10's zone temperature offset is 0 unless faulted.
+PROXY_HISTORIES = {9: ("bmcs_dsessupervisor_csecoffahu09safanspdprx", "ahuSaFanSpeed"), 10: ("bmcs_dsessupervisor_csecoffahu10zonetempofs", None)}
+
+
+def wrangle_control_days(log_files: List[Path], start_year: int, bmcs_dir: Path):
+    """
+    Saves per-day fault experiment and control flags for AHU 9 and 10 to ``data/control-days.parquet``.
+    Run after ``correct_hand_entered_experiments()``. For internal CSIRO use only.
+
+    :param log_files: the fault generator's ``log4jOutput.txt`` files covering the AHU data period.
+    :param start_year: year in which the logs start, for events logged before their first full date.
+    :param bmcs_dir: folder of BMS database dump files converted to parquet, named as the dump files.
+    """
+    gt = pd.read_parquet("data/fault-experiments.parquet")
+    logs = [read_log_events(f, start_year) for f in log_files]
+    spans = [(log.Datetime.min().normalize(), log.Datetime.max().normalize()) for log in logs]
+    events = pd.concat(logs, ignore_index=True)
+    days = []
+    for ahu, (dump_name, unfaulted_column) in PROXY_HISTORIES.items():
+        data = pd.read_parquet(f"data/AHU{ahu}.parquet")
+        deviation = _proxy_deviation(data, ahu, bmcs_dir / f"{dump_name}.parquet", unfaulted_column)
+        days.append(flag_days(data, ahu, gt, events, spans, LISTED_FAULT_DAYS, deviation))
+    pd.concat(days, ignore_index=True).to_parquet("data/control-days.parquet", index=False)
+
+
+def _proxy_deviation(data: pd.DataFrame, ahu: int, history_file: Path, unfaulted_column: Optional[str]) -> pd.Series:
+    """
+    Returns, per day, the largest sustained difference between a proxy point's BMS history and its unfaulted value.
+    Days where the history covers under half of the AHU data are left out, as are history samples the BMS flagged stale or disabled.
+    """
+    history = pd.read_parquet(history_file, columns=["TIMESTAMP", "VALUE", "STATUS_TAG"])
+    history = history[~history.STATUS_TAG.str.contains("stale|disabled")]
+    history.index = pd.to_datetime(history.TIMESTAMP, unit="ms", utc=True).dt.tz_convert(LOCAL_TZ).dt.tz_localize(None)
+    aligned = pd.merge_asof(data.sort_index(), history.VALUE.sort_index(), left_index=True, right_index=True,
+                            tolerance=pd.Timedelta("1min"), direction="nearest")
+    unfaulted = aligned[f"AHU{ahu}{unfaulted_column}"] if unfaulted_column else 0.0
+    sustained = (aligned.VALUE - unfaulted).abs().rolling(SUSTAINED_WINDOW).median()  # ignores brief mismatches while the fan ramps
+    days = aligned.index.normalize()
+    coverage = aligned.VALUE.notna().groupby(days).mean()
+    return sustained.groupby(days).max()[coverage >= 0.5]
 
 
 def join_ground_truth():

@@ -7,7 +7,7 @@ import bz2
 import re
 import xml.etree.ElementTree as ET  # nosec B405 - only parses CSIRO's own archived chart files
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import pandas as pd
 from loguru import logger
@@ -64,10 +64,10 @@ def read_chart(xyc_file: Path) -> pd.DataFrame:
         if key is None:  # XStream back-reference to a series already read
             continue
         m = _POINT_PREFIX.match(key)
-        controller, point = (m["controller"], key[m.end() :]) if m else ("", key)
+        controller, point = (m["controller"], key[m.end():]) if m else ("", key)
         for item in series.iterfind("data/org.jfree.data.xy.XYDataItem"):
             y = item.findtext("y")
-            rows.append((int(float(item.findtext("x"))), controller, point, float(y) if y else None))
+            rows.append((int(float(item.findtext("x", ""))), controller, point, float(y) if y else None))
     df = pd.DataFrame(rows, columns=["epoch_ms", "controller", "point", "value"])
     utc = pd.to_datetime(df.pop("epoch_ms"), unit="ms", utc=True)
     df.insert(0, "time_local", utc.dt.tz_convert(LOCAL_TZ).dt.tz_localize(None))
@@ -86,8 +86,11 @@ def read_proxy_runs(xyc_dir: Path) -> pd.DataFrame:
     for f in sorted(xyc_dir.glob("*.xyc")):
         if f.stat().st_size == 0:  # aborted runs saved an empty chart
             continue
+        run = _RUN_FILE.search(f.name)
+        if run is None:
+            raise ValueError(f"Chart file name names no overridden point: {f.name}")
         df = read_chart(f)
-        frames.append(df[df.point.str.endswith("PRX")].assign(run_file=f.name, overridden_point=_RUN_FILE.search(f.name)["point"]))
+        frames.append(df[df.point.str.endswith("PRX")].assign(run_file=f.name, overridden_point=run["point"]))
     return pd.concat(frames, ignore_index=True)
 
 
@@ -99,7 +102,7 @@ def read_fault_log(log_file: Path, start_year: Optional[int] = None) -> pd.DataF
     :param start_year: year of the log's first events, needed when they precede its first full date.
     :return: one row per fault experiment, in the same schema as ``data/fault-experiments.parquet``.
     """
-    events = _read_log_events(log_file, start_year)
+    events = read_log_events(log_file, start_year)
     rows = []
     for (ahu, point), ev in events.groupby(["AHU", "Point"], sort=False):
         if point not in FAULT_TYPES:
@@ -127,7 +130,7 @@ def experiments_missing_from(ground_truth: pd.DataFrame, experiments: pd.DataFra
     return experiments[~experiments.apply(is_recorded, axis=1)]
 
 
-def _read_log_events(log_file: Path, start_year: Optional[int]) -> pd.DataFrame:
+def read_log_events(log_file: Path, start_year: Optional[int]) -> pd.DataFrame:
     """Reads ``Setting`` and ``Resetting`` events from a fault-generator log, dating each from the latest full date logged before it."""
     events, year = [], None if start_year is None else str(start_year)
     for line in log_file.read_text(encoding="latin-1").splitlines():
@@ -141,7 +144,7 @@ def _read_log_events(log_file: Path, start_year: Optional[int]) -> pd.DataFrame:
     return pd.DataFrame(events, columns=["Datetime", "AHU", "Point", "Action", "Value"])
 
 
-def _ground_truth_row(ahu: int, fault_type: str, start: pd.Series, end: pd.Series) -> list:
+def _ground_truth_row(ahu: int, fault_type: str, start: pd.Series, end: pd.Series) -> List[object]:
     """Builds a ground-truth row for a fault set by ``start`` and ended by ``end``, matching the fault generator's own naming."""
     end_text = f"reset - {start.Value}" if end.Action == "Resetting" else f"set - {end.Value}"
     events = f"{start.Datetime.strftime(_JAVA_DATE)} - set - {start.Value} | {end.Datetime.strftime(_JAVA_DATE)} - {end_text}"
